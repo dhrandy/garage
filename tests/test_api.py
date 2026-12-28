@@ -3111,7 +3111,7 @@ def test_session_scope_migration_signs_out_legacy_sessions_once(tmp_path):
     with main.db() as c:
         assert c.execute("SELECT count(*) FROM sessions").fetchone()[0] == 0
         assert "via_token" in {r["name"] for r in c.execute("PRAGMA table_info(sessions)")}
-        c.execute("INSERT INTO sessions VALUES ('new-session', 1, '2099-01-01', '2026-01-01', 1)")
+        c.execute("INSERT INTO sessions VALUES ('new-session', 1, '2099-01-01', '2026-01-01', 1, NULL)")
     main.init_db()
     with main.db() as c:
         assert c.execute("SELECT count(*) FROM sessions").fetchone()[0] == 1
@@ -3427,3 +3427,41 @@ def test_log_service_advances_yearly_renewal(tmp_path):
         leap = add_reminder("Leap renewal", "2024-02-29", True)
         assert log(leap["id"], "2025-02-15").status_code == 200
         assert reminder(leap["id"])["due_date"] == "2026-02-28"
+
+
+def _token_login(token):
+    c = TestClient(main.app)
+    assert c.post("/api/login", json={"token": token}).status_code == 200
+    return c
+
+
+def test_revoking_a_token_ends_only_its_sessions(tmp_path):
+    main.DB_PATH = tmp_path / "garage.db"
+    main._login_failures.clear()
+    main.init_db()
+    with TestClient(main.app) as admin:
+        assert admin.post("/api/setup", json={"username": "admin-test", "password": "password-123"}).status_code == 200
+        first = admin.post("/api/tokens", json={"name": "first"}).json()
+        second = admin.post("/api/tokens", json={"name": "second"}).json()
+        a, b = _token_login(first["token"]), _token_login(second["token"])
+        assert a.get("/api/me").status_code == 200
+        assert admin.delete(f"/api/tokens/{first['id']}").status_code == 200
+        assert a.get("/api/me").status_code == 401
+        assert b.get("/api/me").status_code == 200
+        assert admin.get("/api/me").status_code == 200
+
+
+def test_migration_signs_out_only_old_token_sessions(tmp_path):
+    main.DB_PATH = tmp_path / "garage.db"
+    main._login_failures.clear()
+    main.init_db()
+    with TestClient(main.app) as admin:
+        assert admin.post("/api/setup", json={"username": "admin-test", "password": "password-123"}).status_code == 200
+        token = admin.post("/api/tokens", json={"name": "agent"}).json()["token"]
+        session = _token_login(token)
+        with main.db() as db:
+            db.execute("ALTER TABLE sessions DROP COLUMN api_token_id")
+        main.init_db()
+        assert session.get("/api/me").status_code == 401
+        assert admin.get("/api/me").status_code == 200
+        assert _token_login(token).get("/api/me").status_code == 200

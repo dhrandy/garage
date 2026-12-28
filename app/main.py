@@ -63,7 +63,7 @@ _api_lock = threading.Lock()
 
 app = FastAPI(
     title="Garage",
-    version="0.2.11",
+    version="0.2.12",
     docs_url=None,
     openapi_url=None,
 )
@@ -266,7 +266,8 @@ def init_db():
           user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
           expires_at TEXT NOT NULL,
           created_at TEXT NOT NULL,
-          via_token INTEGER NOT NULL DEFAULT 0
+          via_token INTEGER NOT NULL DEFAULT 0,
+          api_token_id INTEGER
         );
         CREATE TABLE IF NOT EXISTS vehicles (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -413,6 +414,12 @@ def init_db():
         if "via_token" not in {row["name"] for row in c.execute("PRAGMA table_info(sessions)")}:
             c.execute("ALTER TABLE sessions ADD COLUMN via_token INTEGER NOT NULL DEFAULT 0")
             c.execute("DELETE FROM sessions")
+
+        # Token sessions now remember which token made them, so revoking it ends them.
+        # Older token sessions can't be matched to a token, so they are signed out once.
+        if "api_token_id" not in {row[1] for row in c.execute("PRAGMA table_info(sessions)")}:
+            c.execute("ALTER TABLE sessions ADD COLUMN api_token_id INTEGER")
+            c.execute("DELETE FROM sessions WHERE via_token=1")
         user_columns = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
         if "show_all_vehicles" not in user_columns:
             c.execute(
@@ -576,7 +583,8 @@ def current_user(request: Request, admin: bool = False) -> sqlite3.Row:
     with db() as c:
         row = c.execute(
             """SELECT u.*, s.via_token AS token_session FROM sessions s JOIN users u ON u.id=s.user_id
-          WHERE s.token_hash=? AND s.expires_at>? AND u.active=1""",
+          WHERE s.token_hash=? AND s.expires_at>? AND u.active=1
+              AND (s.via_token=0 OR EXISTS(SELECT 1 FROM api_tokens t WHERE t.id=s.api_token_id AND t.revoked=0))""",
             (token_hash, now_iso()),
         ).fetchone()
     if not row:
@@ -593,19 +601,19 @@ def current_user(request: Request, admin: bool = False) -> sqlite3.Row:
     return row
 
 
-def set_session(response: Response, user_id: int, via_token: bool = False):
+def set_session(response: Response, user_id: int, api_token_id: int | None = None):
     raw = secrets.token_urlsafe(32)
     expires = datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS)
     with db() as c:
         c.execute("DELETE FROM sessions WHERE expires_at<=?", (now_iso(),))
         c.execute(
-            "INSERT INTO sessions(token_hash,user_id,expires_at,created_at,via_token) VALUES(?,?,?,?,?)",
+            "INSERT INTO sessions(token_hash,user_id,expires_at,created_at,via_token,api_token_id) VALUES(?,?,?,?,?,?)",
             (
                 hashlib.sha256(raw.encode()).hexdigest(),
                 user_id,
                 expires.isoformat(),
                 now_iso(),
-                int(via_token),
+                int(api_token_id is not None), api_token_id,
             ),
         )
     response.set_cookie(
@@ -918,6 +926,7 @@ def login(body: Credentials, request: Request, response: Response):
         )
     row = None
     token_value = None
+    token_id = None
     with db() as c:
         token_value = body.token or (
             body.password if body.username == "" and body.password and body.password.startswith("gar_") else None
@@ -928,7 +937,7 @@ def login(body: Credentials, request: Request, response: Response):
             if body.username in (None, "") and (body.token is None or body.password is None) and len(token_value) <= 256:
                 candidate = hashlib.sha256(token_value.encode()).hexdigest()
                 tokens = c.execute(
-                    """SELECT t.token_hash, u.* FROM api_tokens t
+                    """SELECT t.id AS api_token_id, t.token_hash, u.* FROM api_tokens t
                     JOIN users u ON u.id=t.created_by
                     WHERE t.revoked=0 AND u.active=1"""
                 ).fetchall()
@@ -936,7 +945,7 @@ def login(body: Credentials, request: Request, response: Response):
                 # constant time, including those after a match.
                 for token in tokens:
                     if hmac.compare_digest(candidate, token["token_hash"]):
-                        row = token
+                        row, token_id = token, token["api_token_id"]
         elif body.username is not None and body.password is not None:
             user = c.execute(
                 "SELECT * FROM users WHERE username=? COLLATE NOCASE",
@@ -955,7 +964,7 @@ def login(body: Credentials, request: Request, response: Response):
         )
         raise HTTPException(401, message)
     clear_login_failures(ip)
-    set_session(response, row["id"], via_token=bool(token_value))
+    set_session(response, row["id"], api_token_id=token_id)
     return {"user": public_user(row), "token_session": bool(token_value)}
 
 
@@ -2280,6 +2289,7 @@ def revoke_token(item_id: int, request: Request):
             ).rowcount
         if not deleted:
             raise HTTPException(404, "Token not found")
+        c.execute("DELETE FROM sessions WHERE api_token_id=?", (item_id,))
     return {"ok": True}
 
 
